@@ -37,6 +37,20 @@ interface RemoteRepoStatus {
   updatedAt?: string | null;
   latestSha?: string | null;
   latestMessage?: string | null;
+  latestRun?: {
+    id: number;
+    name: string;
+    status: string;
+    conclusion: string | null;
+    htmlUrl: string;
+    createdAt: string;
+  } | null;
+  latestRelease?: {
+    tagName: string;
+    name: string;
+    htmlUrl: string;
+    assets: Array<{ name: string; downloadUrl: string; size: number }>;
+  } | null;
 }
 
 interface DeviceFlowSession {
@@ -552,6 +566,64 @@ git push -u origin ${branch || 'main'} --force`;
                   — <span className="text-slate-700">{remoteStatus.latestMessage}</span>
                 </div>
               )}
+
+              {remoteStatus.latestRun && (
+                <div className="pt-1.5 border-t border-slate-100">
+                  <div className="flex items-center justify-between gap-2">
+                    <span>
+                      GitHub Actions ({remoteStatus.latestRun.name}):{' '}
+                      <strong
+                        className={
+                          remoteStatus.latestRun.conclusion === 'success'
+                            ? 'text-emerald-700'
+                            : remoteStatus.latestRun.conclusion === 'failure'
+                              ? 'text-rose-700'
+                              : 'text-amber-700'
+                        }
+                      >
+                        {remoteStatus.latestRun.status === 'completed'
+                          ? remoteStatus.latestRun.conclusion === 'success'
+                            ? 'Build APK thành công'
+                            : `Lỗi (${remoteStatus.latestRun.conclusion})`
+                          : 'Đang biên dịch APK...'}
+                      </strong>
+                    </span>
+                    <a
+                      href={remoteStatus.latestRun.htmlUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="font-medium text-emerald-700 hover:underline whitespace-nowrap shrink-0"
+                    >
+                      Xem nhật ký
+                    </a>
+                  </div>
+                </div>
+              )}
+
+              {remoteStatus.latestRelease && remoteStatus.latestRelease.assets.length > 0 && (
+                <div className="pt-2 border-t border-slate-100 space-y-1.5">
+                  <div className="font-semibold text-slate-800">
+                    Bản phát hành APK ({remoteStatus.latestRelease.tagName}):
+                  </div>
+                  <div className="space-y-1">
+                    {remoteStatus.latestRelease.assets.map((asset) => (
+                      <a
+                        key={asset.name}
+                        href={asset.downloadUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-900 hover:bg-emerald-100 transition-colors"
+                      >
+                        <span className="font-mono truncate">{asset.name}</span>
+                        <span className="text-[11px] font-semibold whitespace-nowrap shrink-0 tabular-nums">
+                          {(asset.size / (1024 * 1024)).toFixed(1)} MB
+                        </span>
+                      </a>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               <div className="flex flex-wrap items-center gap-3 pt-2">
                 <a
                   href={`https://github.com/${repo}/actions`}

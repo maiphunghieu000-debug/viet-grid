@@ -164,13 +164,12 @@ async function startServer() {
   app.get('/api/github-remote-status', async (req, res) => {
     try {
       const repo = String(req.query.repo || 'maiphunghieu000-debug/viet-grid').trim();
-      const [repoResp, commitsResp] = await Promise.all([
-        fetch(`https://api.github.com/repos/${repo}`, {
-          headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'VietGrid-Deployer' },
-        }),
-        fetch(`https://api.github.com/repos/${repo}/commits?per_page=1`, {
-          headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'VietGrid-Deployer' },
-        }),
+      const headers = { Accept: 'application/vnd.github+json', 'User-Agent': 'VietGrid-Deployer' };
+      const [repoResp, commitsResp, runsResp, releasesResp] = await Promise.all([
+        fetch(`https://api.github.com/repos/${repo}`, { headers }),
+        fetch(`https://api.github.com/repos/${repo}/commits?per_page=1`, { headers }),
+        fetch(`https://api.github.com/repos/${repo}/actions/runs?per_page=3`, { headers }),
+        fetch(`https://api.github.com/repos/${repo}/releases?per_page=3`, { headers }),
       ]);
 
       if (!repoResp.ok) {
@@ -180,7 +179,18 @@ async function startServer() {
 
       const repoData = (await repoResp.json()) as Record<string, unknown>;
       const commitsData = commitsResp.ok ? ((await commitsResp.json()) as Array<Record<string, unknown>>) : [];
+      const runsData = runsResp.ok ? ((await runsResp.json()) as { workflow_runs?: Array<Record<string, unknown>> }) : {};
+      const releasesData = releasesResp.ok ? ((await releasesResp.json()) as Array<Record<string, unknown>>) : [];
       const latestCommit = commitsData[0];
+      const latestRun = runsData.workflow_runs?.[0];
+      const latestRelease = releasesData[0];
+      const releaseAssets = Array.isArray(latestRelease?.assets)
+        ? (latestRelease.assets as Array<Record<string, unknown>>).map((a) => ({
+            name: String(a.name || ''),
+            downloadUrl: String(a.browser_download_url || ''),
+            size: Number(a.size || 0),
+          }))
+        : [];
 
       res.json({
         exists: true,
@@ -193,6 +203,24 @@ async function startServer() {
           typeof (latestCommit?.commit as Record<string, unknown>)?.message === 'string'
             ? String((latestCommit.commit as Record<string, unknown>).message).split('\n')[0]
             : null,
+        latestRun: latestRun
+          ? {
+              id: latestRun.id,
+              name: String(latestRun.name || 'Release'),
+              status: String(latestRun.status || ''),
+              conclusion: latestRun.conclusion ? String(latestRun.conclusion) : null,
+              htmlUrl: String(latestRun.html_url || `https://github.com/${repo}/actions`),
+              createdAt: String(latestRun.created_at || ''),
+            }
+          : null,
+        latestRelease: latestRelease
+          ? {
+              tagName: String(latestRelease.tag_name || ''),
+              name: String(latestRelease.name || ''),
+              htmlUrl: String(latestRelease.html_url || `https://github.com/${repo}/releases`),
+              assets: releaseAssets,
+            }
+          : null,
       });
     } catch {
       res.json({ exists: false });

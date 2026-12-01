@@ -35,7 +35,7 @@ jobs:
           echo "version=$v" >>"$GITHUB_OUTPUT"
           echo "### v$v (\`${GITHUB_SHA::9}\`)" >>"$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '21'
@@ -55,10 +55,16 @@ jobs:
       - name: Release key
         env:
           KEYSTORE_BASE64: ${{ secrets.GRIDCRAFT_KEYSTORE_BASE64 }}
+          SECRET_STORE_PASS: ${{ secrets.GRIDCRAFT_KEYSTORE_PASSWORD }}
+          SECRET_KEY_ALIAS: ${{ secrets.GRIDCRAFT_KEY_ALIAS }}
+          SECRET_KEY_PASS: ${{ secrets.GRIDCRAFT_KEY_PASSWORD }}
         run: |
           if [ -n "$KEYSTORE_BASE64" ]; then
             printf '%s' "$KEYSTORE_BASE64" | base64 -d >"$RUNNER_TEMP/release.p12"
             echo "GRIDCRAFT_KEYSTORE=$RUNNER_TEMP/release.p12" >>"$GITHUB_ENV"
+            echo "GRIDCRAFT_KEYSTORE_PASSWORD=$SECRET_STORE_PASS" >>"$GITHUB_ENV"
+            echo "GRIDCRAFT_KEY_ALIAS=$SECRET_KEY_ALIAS" >>"$GITHUB_ENV"
+            echo "GRIDCRAFT_KEY_PASSWORD=$SECRET_KEY_PASS" >>"$GITHUB_ENV"
           else
             echo "::notice::Generating release keystore for viet-grid APK build"
             keytool -genkeypair -v \
@@ -81,10 +87,8 @@ jobs:
         working-directory: apps/gridcraft-android/android
         env:
           VERSION: ${{ steps.v.outputs.version }}
-          GRIDCRAFT_KEYSTORE_PASSWORD: ${{ secrets.GRIDCRAFT_KEYSTORE_PASSWORD || env.GRIDCRAFT_KEYSTORE_PASSWORD }}
-          GRIDCRAFT_KEY_ALIAS: ${{ secrets.GRIDCRAFT_KEY_ALIAS || env.GRIDCRAFT_KEY_ALIAS }}
-          GRIDCRAFT_KEY_PASSWORD: ${{ secrets.GRIDCRAFT_KEY_PASSWORD || env.GRIDCRAFT_KEY_PASSWORD }}
         run: |
+          chmod +x ./gradlew
           mkdir -p "$GITHUB_WORKSPACE/dist-apk"
           for abi in arm64-v8a armeabi-v7a; do
             ./gradlew assembleRelease "-Pgridcraft.abis=$abi" "-Pgridcraft.version=$VERSION" --no-daemon
@@ -136,12 +140,19 @@ jobs:
           else
             TAG_NAME="v0.0.1-beta-telex"
           fi
+
+          cat <<'EOF' > release_notes.md
+          ## Bản vá lỗi gõ Tiếng Việt Telex trên Bàn phím rời (Physical/Hardware Keyboard)
+          - Hỗ trợ gõ tiếng Việt kiểu Telex đầy đủ (`aa, aw, ee, oo, ow, uw, uow/ươ, dd` và 5 dấu thanh `s, f, r, x, j` + xóa dấu `z`) khi dùng bàn phím rời trên tablet Android.
+          - Tự động thoát chế độ bàn phím số (`keypad = false`) khi gõ từ bàn phím vật lý trên lưới ô.
+          - Bảo vệ cú pháp tên hàm và địa chỉ ô trong công thức Excel (`=VLOOKUP(A2, AA1:DD10, 2, FALSE)`).
+          - Hỗ trợ đầy đủ trên FormulaBar, ShapeTextEditor, RenameDialog, FindField, CommentCard, Cards View và Tell Me.
+          EOF
+
           gh release delete "$TAG_NAME" --yes --cleanup-tag || true
           gh release create "$TAG_NAME" \
+            --target "$GITHUB_SHA" \
             --title "VietGrid (GridCraft Android) $TAG_NAME — Fix Telex Bàn phím rời" \
-            --notes "## Bản vá lỗi gõ Tiếng Việt Telex trên Bàn phím rời (Physical/Hardware Keyboard)
-          - Hỗ trợ gõ tiếng Việt kiểu Telex đầy đủ (\`aa, aw, ee, oo, ow, uw, uow/ươ, dd\` và 5 dấu thanh \`s, f, r, x, j\` + xóa dấu \`z\`) khi dùng bàn phím rời trên tablet Android.
-          - Tự động thoát chế độ bàn phím số (\`keypad = false\`) khi gõ từ bàn phím vật lý trên lưới ô.
-          - Bảo vệ cú pháp tên hàm và địa chỉ ô trong công thức Excel (\`=VLOOKUP(A2, AA1:DD10, 2, FALSE)\`)." \
+            --notes-file release_notes.md \
             -- dist-apk/*
           echo "Published release **$TAG_NAME** with signed Android APKs." >>"$GITHUB_STEP_SUMMARY"
