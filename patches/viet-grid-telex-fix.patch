@@ -1,0 +1,1157 @@
+diff --git a/apps/gridcraft-android/android/app/src/main/java/io/github/artcraftandroid/gridcraft/ui/AppViewModel.kt b/apps/gridcraft-android/android/app/src/main/java/io/github/artcraftandroid/gridcraft/ui/AppViewModel.kt
+index 3a1d946..f8b4525 100644
+--- a/apps/gridcraft-android/android/app/src/main/java/io/github/artcraftandroid/gridcraft/ui/AppViewModel.kt
++++ b/apps/gridcraft-android/android/app/src/main/java/io/github/artcraftandroid/gridcraft/ui/AppViewModel.kt
+@@ -1716,13 +1716,28 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
+         val ctrl = key.isCtrlPressed
+         if (editing) {
+             // keys that come before the formula bar has the focus (fast typing) still go into the edit
+-            if (keypad) return false
+             val ch = key.utf16CodePoint
+             when {
+                 k == androidx.compose.ui.input.key.Key.Enter || k == androidx.compose.ui.input.key.Key.NumPadEnter -> commitEdit(if (shift) "up" else "down")
++                k == androidx.compose.ui.input.key.Key.Tab -> commitEdit(if (shift) "left" else "right")
+                 k == androidx.compose.ui.input.key.Key.Escape -> cancelEdit()
+-                k == androidx.compose.ui.input.key.Key.Backspace -> editText = editText.dropLast(1)
+-                ch > 31 && !ctrl && !key.isAltPressed -> editText += String(Character.toChars(ch))
++                k == androidx.compose.ui.input.key.Key.Backspace -> {
++                    keypad = false
++                    val text = editValue.text
++                    val start = minOf(editValue.selection.start, editValue.selection.end).coerceIn(0, text.length)
++                    val end = maxOf(editValue.selection.start, editValue.selection.end).coerceIn(0, text.length)
++                    if (start != end) {
++                        val next = text.substring(0, start) + text.substring(end)
++                        editValue = androidx.compose.ui.text.input.TextFieldValue(next, androidx.compose.ui.text.TextRange(start))
++                    } else if (start > 0) {
++                        val next = text.substring(0, start - 1) + text.substring(start)
++                        editValue = androidx.compose.ui.text.input.TextFieldValue(next, androidx.compose.ui.text.TextRange(start - 1))
++                    }
++                }
++                ch > 31 && !ctrl && !key.isAltPressed -> {
++                    keypad = false
++                    editValue = io.github.artcraftandroid.gridcraft.ui.editor.Telex.appendHardwareChar(editValue, String(Character.toChars(ch)))
++                }
+                 else -> return false
+             }
+             return true
+@@ -1743,7 +1758,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
+             k == androidx.compose.ui.input.key.Key.DirectionRight -> moveSelection(0, 1, shift)
+             k == androidx.compose.ui.input.key.Key.Enter || k == androidx.compose.ui.input.key.Key.NumPadEnter -> moveSelection(if (shift) -1 else 1, 0)
+             k == androidx.compose.ui.input.key.Key.Tab -> moveSelection(0, if (shift) -1 else 1)
+-            k == androidx.compose.ui.input.key.Key.F2 -> beginEdit()
++            k == androidx.compose.ui.input.key.Key.F2 -> {
++                beginEdit()
++                keypad = false
++            }
+             k == androidx.compose.ui.input.key.Key.Delete || k == androidx.compose.ui.input.key.Key.Backspace ->
+                 if (selectedObject != null) deleteObject() else command("edit.clearContents")
+             else -> {
+diff --git a/apps/gridcraft-android/android/app/src/main/java/io/github/artcraftandroid/gridcraft/ui/editor/Cards.kt b/apps/gridcraft-android/android/app/src/main/java/io/github/artcraftandroid/gridcraft/ui/editor/Cards.kt
+index 03e2426..bb23bac 100644
+--- a/apps/gridcraft-android/android/app/src/main/java/io/github/artcraftandroid/gridcraft/ui/editor/Cards.kt
++++ b/apps/gridcraft-android/android/app/src/main/java/io/github/artcraftandroid/gridcraft/ui/editor/Cards.kt
+@@ -118,7 +118,7 @@ private fun CardDetail(vm: AppViewModel, t: TableCards, i: Int) {
+         AlertDialog(
+             onDismissRequest = { vm.cardEdit = null },
+             title = { Text(t.fields.getOrNull(f).orEmpty()) },
+-            text = { OutlinedTextField(value = text, onValueChange = { text = it }, singleLine = true) },
++            text = { OutlinedTextField(value = text, onValueChange = { text = Telex.transformStringChange(text, it) }, singleLine = true) },
+             confirmButton = { TextButton(onClick = { vm.setCardValue(card.row, f, text) }) { Text("OK") } },
+             dismissButton = { TextButton(onClick = { vm.cardEdit = null }) { Text("Cancel") } },
+         )
+diff --git a/apps/gridcraft-android/android/app/src/main/java/io/github/artcraftandroid/gridcraft/ui/editor/Chrome.kt b/apps/gridcraft-android/android/app/src/main/java/io/github/artcraftandroid/gridcraft/ui/editor/Chrome.kt
+index 0bab684..6882e15 100644
+--- a/apps/gridcraft-android/android/app/src/main/java/io/github/artcraftandroid/gridcraft/ui/editor/Chrome.kt
++++ b/apps/gridcraft-android/android/app/src/main/java/io/github/artcraftandroid/gridcraft/ui/editor/Chrome.kt
+@@ -46,6 +46,12 @@ import androidx.compose.ui.draw.drawBehind
+ import androidx.compose.ui.draw.shadow
+ import androidx.compose.ui.focus.FocusRequester
+ import androidx.compose.ui.focus.focusRequester
++import androidx.compose.ui.input.key.Key
++import androidx.compose.ui.input.key.KeyEventType
++import androidx.compose.ui.input.key.isShiftPressed
++import androidx.compose.ui.input.key.key
++import androidx.compose.ui.input.key.onPreviewKeyEvent
++import androidx.compose.ui.input.key.type
+ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+ import androidx.compose.ui.geometry.Offset
+ import androidx.compose.ui.graphics.Color
+@@ -222,7 +228,13 @@ fun FormulaBar(vm: AppViewModel) {
+             BasicTextField(
+                 value = vm.editValue,
+                 // expanded, the field wraps; Enter still enters (a new line in a cell is not typed here)
+-                onValueChange = { v -> if (expanded && v.text.count { it == '\n' } > vm.editValue.text.count { it == '\n' }) vm.commitEdit("down") else vm.editValue = v },
++                onValueChange = { v ->
++                    if (expanded && v.text.count { it == '\n' } > vm.editValue.text.count { it == '\n' }) {
++                        vm.commitEdit("down")
++                    } else {
++                        vm.editValue = Telex.transformTextFieldValue(vm.editValue, v)
++                    }
++                },
+                 singleLine = !expanded,
+                 maxLines = lines,
+                 textStyle = TextStyle(color = GridColors.OnSettings, fontSize = 16.sp),
+@@ -230,7 +242,29 @@ fun FormulaBar(vm: AppViewModel) {
+                 visualTransformation = if (vm.editText.startsWith("=")) RefColorsTransformation else androidx.compose.ui.text.input.VisualTransformation.None,
+                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                 keyboardActions = KeyboardActions(onDone = { vm.commitEdit("down") }),
+-                modifier = Modifier.weight(1f).then(if (expanded) Modifier.padding(vertical = 11.dp) else Modifier).focusRequester(focus),
++                modifier = Modifier
++                    .weight(1f)
++                    .then(if (expanded) Modifier.padding(vertical = 11.dp) else Modifier)
++                    .focusRequester(focus)
++                    .onPreviewKeyEvent { e ->
++                        if (e.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
++                        when (e.key) {
++                            Key.Enter,
++                            Key.NumPadEnter -> {
++                                vm.commitEdit(if (e.isShiftPressed) "up" else "down")
++                                true
++                            }
++                            Key.Tab -> {
++                                vm.commitEdit(if (e.isShiftPressed) "left" else "right")
++                                true
++                            }
++                            Key.Escape -> {
++                                vm.cancelEdit()
++                                true
++                            }
++                            else -> false
++                        }
++                    },
+             )
+             vm.pickerKind?.let { kind ->
+                 BarButton((if (kind == "time") LucideIcons.Clock else LucideIcons.Calendar).glyph(), GridColors.OnBar, { vm.dialog = "pickDateTime" }, width = 40.dp, height = 40.dp, label = "Pick a Date or Time")
+@@ -534,7 +568,7 @@ fun RenameDialog(vm: AppViewModel, index: Int) {
+     AlertDialog(
+         onDismissRequest = { vm.renaming = null },
+         title = { Text("Rename Sheet") },
+-        text = { OutlinedTextField(value = name, onValueChange = { name = it.take(31) }, singleLine = true) },
++        text = { OutlinedTextField(value = name, onValueChange = { name = Telex.transformStringChange(name, it).take(31) }, singleLine = true) },
+         confirmButton = { TextButton(onClick = { vm.renameSheet(index, name) }) { Text("OK") } },
+         dismissButton = { TextButton(onClick = { vm.renaming = null }) { Text("Cancel") } },
+     )
+@@ -596,7 +630,7 @@ private fun FindField(
+             if (value.isEmpty()) Text(hint, color = GridColors.FindHint, fontSize = 16.sp)
+             BasicTextField(
+                 value = value,
+-                onValueChange = onChange,
++                onValueChange = { onChange(Telex.transformStringChange(value, it)) },
+                 singleLine = true,
+                 textStyle = TextStyle(color = GridColors.OnSettings, fontSize = 16.sp),
+                 cursorBrush = SolidColor(GridColors.Accent),
+@@ -641,7 +675,7 @@ fun CommentCard(vm: AppViewModel) {
+                     if (reply.isEmpty()) Text("Reply", color = GridColors.FindHint, fontSize = 15.sp)
+                     BasicTextField(
+                         value = reply,
+-                        onValueChange = { reply = it },
++                        onValueChange = { reply = Telex.transformStringChange(reply, it) },
+                         singleLine = true,
+                         textStyle = TextStyle(color = GridColors.OnSettings, fontSize = 15.sp),
+                         cursorBrush = SolidColor(GridColors.Accent),
+@@ -701,10 +735,10 @@ fun EditorDialog(vm: AppViewModel) {
+                 title = { Text(title) },
+                 text = {
+                     Column {
+-                        OutlinedTextField(value = a, onValueChange = { a = it.take(255) }, singleLine = true, label = { Text(if (rule == "top10") "Show the top" else "Value") })
++                        OutlinedTextField(value = a, onValueChange = { a = Telex.transformStringChange(a, it).take(255) }, singleLine = true, label = { Text(if (rule == "top10") "Show the top" else "Value") })
+                         if (rule == "between") {
+                             Text("and", color = GridColors.OnSurface, fontSize = 14.sp, modifier = Modifier.padding(vertical = 6.dp))
+-                            OutlinedTextField(value = b, onValueChange = { b = it.take(255) }, singleLine = true, label = { Text("Value") })
++                            OutlinedTextField(value = b, onValueChange = { b = Telex.transformStringChange(b, it).take(255) }, singleLine = true, label = { Text("Value") })
+                         }
+                     }
+                 },
+@@ -717,7 +751,7 @@ fun EditorDialog(vm: AppViewModel) {
+             AlertDialog(
+                 onDismissRequest = { vm.dialog = null },
+                 title = { Text("New Comment") },
+-                text = { OutlinedTextField(value = text, onValueChange = { text = it.take(32767) }, minLines = 2) },
++                text = { OutlinedTextField(value = text, onValueChange = { text = Telex.transformStringChange(text, it).take(32767) }, minLines = 2) },
+                 confirmButton = { TextButton(onClick = { vm.newComment(text) }) { Text("Post") } },
+                 dismissButton = { TextButton(onClick = { vm.dialog = null }) { Text("Cancel") } },
+             )
+@@ -791,7 +825,7 @@ fun EditorDialog(vm: AppViewModel) {
+                     Column {
+                         OutlinedTextField(value = target, onValueChange = { target = it }, singleLine = true, label = { Text("Address") })
+                         Spacer(Modifier.height(8.dp))
+-                        OutlinedTextField(value = text, onValueChange = { text = it }, singleLine = true, label = { Text("Display text") })
++                        OutlinedTextField(value = text, onValueChange = { text = Telex.transformStringChange(text, it) }, singleLine = true, label = { Text("Display text") })
+                     }
+                 },
+                 confirmButton = { TextButton(onClick = { vm.insertLink(target, text) }) { Text("Insert") } },
+@@ -873,7 +907,7 @@ fun FilterSheet(vm: AppViewModel) {
+                 Spacer(Modifier.width(10.dp))
+                 Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                     if (query.isEmpty()) Text("Search", color = GridColors.SettingsValue, fontSize = 16.sp)
+-                    BasicTextField(query, { query = it }, singleLine = true, textStyle = TextStyle(color = GridColors.OnSettings, fontSize = 16.sp), cursorBrush = SolidColor(GridColors.Accent), modifier = Modifier.fillMaxWidth())
++                    BasicTextField(query, { query = Telex.transformStringChange(query, it) }, singleLine = true, textStyle = TextStyle(color = GridColors.OnSettings, fontSize = 16.sp), cursorBrush = SolidColor(GridColors.Accent), modifier = Modifier.fillMaxWidth())
+                 }
+             }
+             Spacer(Modifier.height(12.dp))
+diff --git a/apps/gridcraft-android/android/app/src/main/java/io/github/artcraftandroid/gridcraft/ui/editor/GridView.kt b/apps/gridcraft-android/android/app/src/main/java/io/github/artcraftandroid/gridcraft/ui/editor/GridView.kt
+index 92a5f40..d884008 100644
+--- a/apps/gridcraft-android/android/app/src/main/java/io/github/artcraftandroid/gridcraft/ui/editor/GridView.kt
++++ b/apps/gridcraft-android/android/app/src/main/java/io/github/artcraftandroid/gridcraft/ui/editor/GridView.kt
+@@ -2168,7 +2168,10 @@ private fun ShapeTextEditor(vm: AppViewModel, o: io.github.artcraftandroid.gridc
+     ) {
+         androidx.compose.foundation.text.BasicTextField(
+             value,
+-            { value = it.copy(text = it.text.take(32767)) },
++            {
++                val next = Telex.transformTextFieldValue(value, it)
++                value = if (next.text.length > 32767) next.copy(text = next.text.take(32767)) else next
++            },
+             textStyle = style,
+             cursorBrush = androidx.compose.ui.graphics.SolidColor(GridColors.SheetAccent),
+             modifier = Modifier.fillMaxWidth().focusRequester(focus),
+diff --git a/apps/gridcraft-android/android/app/src/main/java/io/github/artcraftandroid/gridcraft/ui/editor/Telex.kt b/apps/gridcraft-android/android/app/src/main/java/io/github/artcraftandroid/gridcraft/ui/editor/Telex.kt
+new file mode 100644
+index 0000000..0251bb2
+--- /dev/null
++++ b/apps/gridcraft-android/android/app/src/main/java/io/github/artcraftandroid/gridcraft/ui/editor/Telex.kt
+@@ -0,0 +1,414 @@
++package io.github.artcraftandroid.gridcraft.ui.editor
++
++import androidx.compose.ui.text.TextRange
++import androidx.compose.ui.text.input.TextFieldValue
++
++/**
++ * Vietnamese Telex input processor for physical (hardware) keyboards.
++ *
++ * When a physical keyboard is attached to an Android tablet, hardware key presses often bypass the
++ * soft keyboard's Vietnamese IME composition (or arrive directly through [GridView]'s hardware key
++ * listener before the formula bar's [androidx.compose.foundation.text.BasicTextField] establishes an
++ * InputConnection). This processor transforms raw ASCII Telex sequences into precomposed Vietnamese
++ * Unicode while coexisting transparently with soft keyboards and preserving Excel formula syntax.
++ */
++object Telex {
++    data class VowelSpec(
++        val base: Char,
++        val mod: Int, // 0 = none, 1 = circumflex (^), 2 = breve/horn (ă, ơ, ư)
++        val tone: Int, // 0 = ngang, 1 = sắc, 2 = huyền, 3 = hỏi, 4 = ngã, 5 = nặng
++        val upper: Boolean,
++    )
++
++    private data class VowelRow(
++        val base: Char,
++        val mod: Int,
++        val lower: String,
++        val upper: String,
++    )
++
++    private val VOWEL_TABLE = listOf(
++        VowelRow('a', 0, "aáàảãạ", "AÁÀẢÃẠ"),
++        VowelRow('a', 1, "âấầẩẫậ", "ÂẤẦẨẪẬ"),
++        VowelRow('a', 2, "ăắằẳẵặ", "ĂẮẰẲẴẶ"),
++        VowelRow('e', 0, "eéèẻẽẹ", "EÉÈẺẼẸ"),
++        VowelRow('e', 1, "êếềểễệ", "ÊẾỀỂỄỆ"),
++        VowelRow('i', 0, "iíìỉĩị", "IÍÌỈĨỊ"),
++        VowelRow('o', 0, "oóòỏõọ", "OÓÒỎÕỌ"),
++        VowelRow('o', 1, "ôốồổỗộ", "ÔỐỒỔỖỘ"),
++        VowelRow('o', 2, "ơớờởỡợ", "ƠỚỜỞỠỢ"),
++        VowelRow('u', 0, "uúùủũụ", "UÚÙỦŨỤ"),
++        VowelRow('u', 2, "ưứừửữự", "ƯỨỪỬỮỰ"),
++        VowelRow('y', 0, "yýỳỷỹỵ", "YÝỲỶỸỴ"),
++    )
++
++    private val CHAR_TO_VOWEL: Map<Char, VowelSpec> = buildMap {
++        for (row in VOWEL_TABLE) {
++            for (tone in 0..5) {
++                put(row.lower[tone], VowelSpec(row.base, row.mod, tone, upper = false))
++                put(row.upper[tone], VowelSpec(row.base, row.mod, tone, upper = true))
++            }
++        }
++    }
++
++    private val VALID_INITIALS = setOf(
++        "", "b", "c", "ch", "d", "đ", "g", "gh", "gi", "h", "k", "kh", "l", "m",
++        "n", "ng", "ngh", "nh", "p", "ph", "qu", "r", "s", "t", "th", "tr", "v", "x",
++    )
++
++    private val VALID_CODAS = setOf("", "c", "ch", "m", "n", "ng", "nh", "p", "t")
++
++    private data class ParsedSyllable(
++        val initial: String,
++        val vowels: List<VowelSpec>,
++        val coda: String,
++        val tone: Int,
++    )
++
++    fun decodeVowel(ch: Char): VowelSpec? = CHAR_TO_VOWEL[ch]
++
++    fun encodeVowel(v: VowelSpec): Char {
++        for (row in VOWEL_TABLE) {
++            if (row.base == v.base && row.mod == v.mod) {
++                return if (v.upper) row.upper[v.tone] else row.lower[v.tone]
++            }
++        }
++        return if (v.upper) v.base.uppercaseChar() else v.base
++    }
++
++    private fun isAsciiAlpha(ch: Char): Boolean = ch in 'a'..'z' || ch in 'A'..'Z'
++
++    fun isVietnameseWordChar(ch: Char): Boolean =
++        isAsciiAlpha(ch) || ch == 'đ' || ch == 'Đ' || CHAR_TO_VOWEL.containsKey(ch)
++
++    /**
++     * True when [cursorIndex] inside [fullText] is in an unquoted spreadsheet formula expression
++     * (starts with `=` and has an even number of `"` quotes before the cursor).
++     */
++    fun isUnquotedFormulaAt(fullText: String, cursorIndex: Int): Boolean {
++        if (!fullText.trimStart().startsWith("=")) return false
++        var quotes = 0
++        val limit = cursorIndex.coerceIn(0, fullText.length)
++        for (i in 0 until limit) {
++            if (fullText[i] == '"') quotes++
++        }
++        return quotes % 2 == 0
++    }
++
++    private fun parseSyllable(word: String): ParsedSyllable? {
++        if (word.isEmpty()) return null
++        val n = word.length
++        var vStart = -1
++        for (i in 0 until n) {
++            if (decodeVowel(word[i]) != null) {
++                vStart = i
++                break
++            }
++        }
++        if (vStart == -1) return null
++
++        // Handle 'qu' and 'gi' initial clusters when followed by another vowel
++        val firstV = decodeVowel(word[vStart])
++        if (vStart == 1 && word[0].lowercaseChar() == 'q' && firstV?.base == 'u' && firstV.mod == 0 && n > 2 && decodeVowel(word[2]) != null) {
++            vStart = 2
++        } else if (vStart == 1 && word[0].lowercaseChar() == 'g' && firstV?.base == 'i' && firstV.mod == 0 && n > 2 && decodeVowel(word[2]) != null) {
++            vStart = 2
++        }
++
++        var vEnd = vStart
++        val vowels = mutableListOf<VowelSpec>()
++        var tone = 0
++        while (vEnd < n) {
++            val v = decodeVowel(word[vEnd]) ?: break
++            if (v.tone != 0) tone = v.tone
++            vowels.add(v.copy(tone = 0))
++            vEnd++
++        }
++
++        for (i in vEnd until n) {
++            if (decodeVowel(word[i]) != null) return null
++        }
++
++        val initial = word.substring(0, vStart)
++        val coda = word.substring(vEnd)
++        if (initial.lowercase() !in VALID_INITIALS) return null
++        if (coda.lowercase() !in VALID_CODAS) return null
++        if (vowels.isEmpty() || vowels.size > 3) return null
++
++        return ParsedSyllable(initial, vowels, coda, tone)
++    }
++
++    private fun canonicalToneIndex(vowels: List<VowelSpec>, coda: String): Int {
++        if (vowels.size <= 1) return 0
++        val uoIdx = vowels.indexOfFirst { it.base == 'o' && it.mod == 2 }
++        if (uoIdx != -1) return uoIdx
++        val modIdx = vowels.indexOfFirst { it.mod != 0 }
++        if (modIdx != -1) return modIdx
++        if (vowels.size == 3) return 1
++        return if (coda.isNotEmpty()) 1 else 0
++    }
++
++    private fun buildSyllable(s: ParsedSyllable): String {
++        val vowels = s.vowels.map { it.copy(tone = 0) }.toMutableList()
++        for (i in 0 until vowels.size - 1) {
++            if (vowels[i].base == 'u' && vowels[i].mod == 2 && vowels[i + 1].base == 'o' && vowels[i + 1].mod == 0) {
++                if (s.coda.isNotEmpty() || vowels.size >= 3) {
++                    vowels[i + 1] = vowels[i + 1].copy(mod = 2)
++                }
++            }
++        }
++        if (s.tone != 0 && vowels.isNotEmpty()) {
++            val idx = canonicalToneIndex(vowels, s.coda)
++            vowels[idx] = vowels[idx].copy(tone = s.tone)
++        }
++        val sb = StringBuilder(s.initial)
++        for (v in vowels) sb.append(encodeVowel(v))
++        sb.append(s.coda)
++        return sb.toString()
++    }
++
++    /**
++     * Transforms a single word when ASCII character [key] is typed at its end.
++     */
++    fun applyTelexToWord(word: String, key: Char): String {
++        if (!isAsciiAlpha(key)) return word + key
++        if (word.isEmpty()) return key.toString()
++
++        val k = key.lowercaseChar()
++        val lastChar = word.last()
++
++        // 1. Consonant stroke: d + d -> đ, đ + d -> dd
++        if (k == 'd') {
++            if (word == "đ") return "dd"
++            if (word == "Đ") return "D$key"
++            if (word == "d") return "đ"
++            if (word == "D") return "Đ"
++
++            val parsed = parseSyllable(word)
++            if (parsed != null) {
++                when {
++                    parsed.initial == "d" -> return buildSyllable(parsed.copy(initial = "đ"))
++                    parsed.initial == "D" -> return buildSyllable(parsed.copy(initial = "Đ"))
++                    parsed.initial == "đ" && parsed.coda.isEmpty() -> return buildSyllable(parsed.copy(initial = "d")) + key
++                    parsed.initial == "Đ" && parsed.coda.isEmpty() -> return buildSyllable(parsed.copy(initial = "D")) + key
++                }
++            }
++            return word + key
++        }
++
++        // 2. Immediate circumflex undo: â + a -> aa, ê + e -> ee, ô + o -> oo
++        if (k == 'a' || k == 'e' || k == 'o') {
++            val lastV = decodeVowel(lastChar)
++            if (lastV != null && lastV.base == k && lastV.mod == 1) {
++                val reverted = encodeVowel(lastV.copy(mod = 0))
++                return word.dropLast(1) + reverted + key
++            }
++        }
++
++        // 3. Immediate horn/breve undo: ă + w -> aw, ư + w -> uw, ơ + w -> ow, ươ + w -> uow
++        if (k == 'w') {
++            val lastV = decodeVowel(lastChar)
++            if (lastV != null && lastV.mod == 2) {
++                if (word.length >= 2) {
++                    val prevV = decodeVowel(word[word.length - 2])
++                    if (prevV != null && prevV.base == 'u' && prevV.mod == 2 && lastV.base == 'o') {
++                        val revU = encodeVowel(prevV.copy(mod = 0))
++                        val revO = encodeVowel(lastV.copy(mod = 0))
++                        return word.dropLast(2) + revU + revO + key
++                    }
++                }
++                val reverted = encodeVowel(lastV.copy(mod = 0))
++                return word.dropLast(1) + reverted + key
++            }
++        }
++
++        val parsed = parseSyllable(word) ?: return word + key
++
++        // 4. Circumflex modifiers: a -> â, e -> ê, o -> ô
++        if (k == 'a' || k == 'e' || k == 'o') {
++            val targetIdx = parsed.vowels.indexOfFirst { it.base == k && it.mod == 0 }
++            if (targetIdx != -1) {
++                val vBases = parsed.vowels.map { it.base }.joinToString("")
++                val canCircumflex =
++                    (k == 'a' && vBases in setOf("a", "ay", "au", "ua", "uay")) ||
++                    (k == 'e' && vBases in setOf("e", "eu", "ie", "ye", "ue", "uye")) ||
++                    (k == 'o' && vBases in setOf("o", "oi", "uo"))
++                if (canCircumflex) {
++                    val nextVowels = parsed.vowels.mapIndexed { idx, v ->
++                        if (idx == targetIdx) v.copy(mod = 1) else v
++                    }
++                    return buildSyllable(parsed.copy(vowels = nextVowels))
++                }
++            }
++        }
++
++        // 5. Horn / breve modifier: w -> ă, ơ, ư, ươ
++        if (k == 'w') {
++            val vBases = parsed.vowels.map { it.base }.joinToString("")
++            val hasUnmodifiedUo = vBases.startsWith("uo") && (parsed.vowels[0].mod == 0 || parsed.vowels[1].mod == 0)
++
++            if (!hasUnmodifiedUo && parsed.vowels.any { it.mod == 2 }) {
++                val revertedVowels = parsed.vowels.map { if (it.mod == 2) it.copy(mod = 0) else it }
++                return buildSyllable(parsed.copy(vowels = revertedVowels)) + key
++            }
++
++            if (vBases in setOf("uo", "uoi", "uou")) {
++                val nextVowels = parsed.vowels.mapIndexed { idx, v ->
++                    if (idx == 0 || idx == 1) v.copy(mod = 2) else v
++                }
++                return buildSyllable(parsed.copy(vowels = nextVowels))
++            }
++
++            if (vBases in setOf("a", "oa")) {
++                val aIdx = parsed.vowels.indexOfFirst { it.base == 'a' }
++                if (aIdx != -1) {
++                    val nextVowels = parsed.vowels.mapIndexed { idx, v ->
++                        if (idx == aIdx) v.copy(mod = 2) else v
++                    }
++                    return buildSyllable(parsed.copy(vowels = nextVowels))
++                }
++            }
++
++            if (vBases in setOf("o", "oi")) {
++                val nextVowels = parsed.vowels.mapIndexed { idx, v ->
++                    if (idx == 0) v.copy(mod = 2) else v
++                }
++                return buildSyllable(parsed.copy(vowels = nextVowels))
++            }
++
++            if (vBases in setOf("u", "ua", "ui", "uu")) {
++                val nextVowels = parsed.vowels.mapIndexed { idx, v ->
++                    if (idx == 0) v.copy(mod = 2) else v
++                }
++                return buildSyllable(parsed.copy(vowels = nextVowels))
++            }
++
++            return word + key
++        }
++
++        // 6. Tone marks: s (1), f (2), r (3), x (4), j (5), and tone removal z (0)
++        val newTone = when (k) {
++            's' -> 1
++            'f' -> 2
++            'r' -> 3
++            'x' -> 4
++            'j' -> 5
++            else -> -1
++        }
++        if (newTone != -1) {
++            return if (parsed.tone == newTone) {
++                buildSyllable(parsed.copy(tone = 0)) + key
++            } else {
++                buildSyllable(parsed.copy(tone = newTone))
++            }
++        }
++
++        if (k == 'z') {
++            return if (parsed.tone != 0) {
++                buildSyllable(parsed.copy(tone = 0))
++            } else {
++                word + key
++            }
++        }
++
++        // 7. Normal character appended: reposition tone if syllable already has a tone or horn/breve
++        val combined = word + key
++        val reparsed = parseSyllable(combined)
++        if (reparsed != null && (reparsed.tone != 0 || reparsed.vowels.any { it.mod == 2 })) {
++            return buildSyllable(reparsed)
++        }
++
++        return combined
++    }
++
++    /**
++     * Transforms a single-character ASCII insertion transition `(oldText -> newText)` at [newCursor].
++     * Leaves soft-keyboard IME multi-character replacements and unquoted formulas untouched.
++     */
++    fun transformTextOnAsciiInsert(
++        oldText: String,
++        newText: String,
++        newCursor: Int = newText.length,
++    ): Pair<String, Int> {
++        if (newText.length != oldText.length + 1 || newCursor < 1 || newCursor > newText.length) {
++            return newText to newCursor
++        }
++        val insertedIndex = newCursor - 1
++        val insertedChar = newText[insertedIndex]
++        if (!isAsciiAlpha(insertedChar)) {
++            return newText to newCursor
++        }
++
++        val prefixBeforeInsert = newText.substring(0, insertedIndex)
++        val suffixAfterInsert = newText.substring(newCursor)
++        if (prefixBeforeInsert + suffixAfterInsert != oldText) {
++            return newText to newCursor
++        }
++
++        if (isUnquotedFormulaAt(newText, newCursor)) {
++            return newText to newCursor
++        }
++
++        var wordStart = insertedIndex
++        while (wordStart > 0 && isVietnameseWordChar(newText[wordStart - 1])) {
++            wordStart--
++        }
++
++        val wordBefore = newText.substring(wordStart, insertedIndex)
++        if (wordBefore.isEmpty()) {
++            return newText to newCursor
++        }
++
++        val transformedWord = applyTelexToWord(wordBefore, insertedChar)
++        val finalPrefix = newText.substring(0, wordStart) + transformedWord
++        return (finalPrefix + suffixAfterInsert) to finalPrefix.length
++    }
++
++    /**
++     * Transforms a [TextFieldValue] transition inside Compose's [androidx.compose.foundation.text.BasicTextField].
++     */
++    fun transformTextFieldValue(oldValue: TextFieldValue, newValue: TextFieldValue): TextFieldValue {
++        // If an external soft-keyboard IME is actively modifying a multi-char composing span
++        // that altered existing characters, transformTextOnAsciiInsert will detect the prefix mismatch
++        // and leave newValue untouched.
++        val cursor = newValue.selection.end.coerceIn(0, newValue.text.length)
++        if (!newValue.selection.collapsed) return newValue
++        val (transformedText, transformedCursor) = transformTextOnAsciiInsert(oldValue.text, newValue.text, cursor)
++        if (transformedText == newValue.text) return newValue
++        return TextFieldValue(
++            text = transformedText,
++            selection = TextRange(transformedCursor),
++        )
++    }
++
++    /**
++     * Transforms a plain [String] `onValueChange` transition (e.g. in [androidx.compose.material3.OutlinedTextField]).
++     */
++    fun transformStringChange(oldText: String, newText: String): String {
++        if (newText.length != oldText.length + 1) return newText
++        // Find where the single character was inserted
++        var diffIdx = 0
++        while (diffIdx < oldText.length && oldText[diffIdx] == newText[diffIdx]) {
++            diffIdx++
++        }
++        return transformTextOnAsciiInsert(oldText, newText, diffIdx + 1).first
++    }
++
++    /**
++     * Appends a character from a hardware [androidx.compose.ui.input.key.KeyEvent] directly into [current]
++     * at the cursor position and applies Telex transformation.
++     */
++    fun appendHardwareChar(current: TextFieldValue, inserted: String): TextFieldValue {
++        val text = current.text
++        val start = minOf(current.selection.start, current.selection.end).coerceIn(0, text.length)
++        val end = maxOf(current.selection.start, current.selection.end).coerceIn(0, text.length)
++        val baseText = text.substring(0, start) + text.substring(end)
++        val rawNext = baseText.substring(0, start) + inserted + baseText.substring(start)
++        val nextCursor = start + inserted.length
++        if (inserted.length == 1) {
++            val (transformedText, transformedCursor) = transformTextOnAsciiInsert(baseText, rawNext, nextCursor)
++            return TextFieldValue(transformedText, TextRange(transformedCursor))
++        }
++        return TextFieldValue(rawNext, TextRange(nextCursor))
++    }
++}
+diff --git a/apps/gridcraft-android/android/app/src/main/java/io/github/artcraftandroid/gridcraft/ui/editor/TellMe.kt b/apps/gridcraft-android/android/app/src/main/java/io/github/artcraftandroid/gridcraft/ui/editor/TellMe.kt
+index 3020704..bb40699 100644
+--- a/apps/gridcraft-android/android/app/src/main/java/io/github/artcraftandroid/gridcraft/ui/editor/TellMe.kt
++++ b/apps/gridcraft-android/android/app/src/main/java/io/github/artcraftandroid/gridcraft/ui/editor/TellMe.kt
+@@ -459,7 +459,7 @@ private fun TellMeField(query: String, onQuery: (String) -> Unit, onSearch: () -
+                 if (query.isEmpty()) Text("Search for a command", color = GridColors.Disabled, fontSize = 16.sp, maxLines = 1)
+                 BasicTextField(
+                     value = query,
+-                    onValueChange = onQuery,
++                    onValueChange = { onQuery(Telex.transformStringChange(query, it)) },
+                     singleLine = true,
+                     textStyle = TextStyle(color = GridColors.OnSurface, fontSize = 16.sp),
+                     cursorBrush = SolidColor(GridColors.Accent),
+diff --git a/apps/gridcraft-android/android/app/src/test/java/io/github/artcraftandroid/gridcraft/ui/editor/TelexTest.kt b/apps/gridcraft-android/android/app/src/test/java/io/github/artcraftandroid/gridcraft/ui/editor/TelexTest.kt
+new file mode 100644
+index 0000000..a35b46c
+--- /dev/null
++++ b/apps/gridcraft-android/android/app/src/test/java/io/github/artcraftandroid/gridcraft/ui/editor/TelexTest.kt
+@@ -0,0 +1,87 @@
++package io.github.artcraftandroid.gridcraft.ui.editor
++
++import androidx.compose.ui.text.TextRange
++import androidx.compose.ui.text.input.TextFieldValue
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class TelexTest {
++    private fun typeKeys(keys: String, initial: String = ""): String {
++        var value = TextFieldValue(initial, TextRange(initial.length))
++        for (ch in keys) {
++            value = Telex.appendHardwareChar(value, ch.toString())
++        }
++        return value.text
++    }
++
++    @Test
++    fun vowels_and_dyed_d() {
++        assertEquals("â", typeKeys("aa"))
++        assertEquals("ă", typeKeys("aw"))
++        assertEquals("ê", typeKeys("ee"))
++        assertEquals("ô", typeKeys("oo"))
++        assertEquals("ơ", typeKeys("ow"))
++        assertEquals("ư", typeKeys("uw"))
++        assertEquals("đ", typeKeys("dd"))
++        assertEquals("Đ", typeKeys("DD"))
++        assertEquals("Đ", typeKeys("Dd"))
++    }
++
++    @Test
++    fun common_vietnamese_words_and_phrases() {
++        assertEquals("Tiếng Việt", typeKeys("Tieengs Vieetj"))
++        assertEquals("tiếng việt", typeKeys("tiengse vietje"))
++        assertEquals("người", typeKeys("nguwowif"))
++        assertEquals("người", typeKeys("nguowif"))
++        assertEquals("người", typeKeys("nguoiwf"))
++        assertEquals("được", typeKeys("dduwowcj"))
++        assertEquals("được", typeKeys("dduowcj"))
++        assertEquals("được", typeKeys("duocwjd"))
++        assertEquals("hương", typeKeys("huwowng"))
++        assertEquals("trường", typeKeys("truowfng"))
++        assertEquals("nước", typeKeys("nuowcs"))
++        assertEquals("hòa", typeKeys("hoaf"))
++        assertEquals("hoàng", typeKeys("hoafng"))
++        assertEquals("toán", typeKeys("toans"))
++        assertEquals("toán", typeKeys("tosan"))
++        assertEquals("quốc", typeKeys("quoocs"))
++        assertEquals("quớ", typeKeys("quows"))
++        assertEquals("quá", typeKeys("quas"))
++        assertEquals("giá", typeKeys("gias"))
++        assertEquals("gì", typeKeys("gif"))
++        assertEquals("giữ", typeKeys("giuwx"))
++        assertEquals("giữa", typeKeys("giuwax"))
++        assertEquals("tuấn", typeKeys("tuaans"))
++        assertEquals("luật", typeKeys("luaatj"))
++        assertEquals("ngoài", typeKeys("ngoaif"))
++        assertEquals("khuỷu", typeKeys("khuyur"))
++        assertEquals("nguyễn", typeKeys("nguyeenx"))
++        assertEquals("chuyện", typeKeys("chuyeenj"))
++        assertEquals("tuyết", typeKeys("tuyeets"))
++    }
++
++    @Test
++    fun double_key_undo_and_english_words() {
++        assertEquals("free", typeKeys("free"))
++        assertEquals("class", typeKeys("class"))
++        assertEquals("add", typeKeys("add"))
++        assertEquals("see", typeKeys("seee"))
++        assertEquals("too", typeKeys("tooo"))
++        assertEquals("off", typeKeys("offf"))
++        assertEquals("law", typeKeys("laww"))
++        assertEquals("row", typeKeys("roww"))
++        assertEquals("dd", typeKeys("ddd"))
++        assertEquals("aa", typeKeys("aaa"))
++        assertEquals("aw", typeKeys("aww"))
++    }
++
++    @Test
++    fun formulas_stay_intact_outside_string_literals() {
++        assertTrue(Telex.isUnquotedFormulaAt("=VLOOKUP(A1, AA1:DD10, 2)", 15))
++        assertFalse(Telex.isUnquotedFormulaAt("=IF(A1>0, \"Đạt", 14))
++        assertEquals("=VLOOKUP(A1, AA1:DD10, 2, FALSE)", typeKeys("=VLOOKUP(A1, AA1:DD10, 2, FALSE)"))
++        assertEquals("=IF(A1>=5, \"Đạt\", \"Trượt\")", typeKeys("=IF(A1>=5, \"DDajt\", \"Truwowjt\")"))
++    }
++}
+diff --git a/apps/gridcraft-android/src/lib.rs b/apps/gridcraft-android/src/lib.rs
+index 4e40ab8..20f23fc 100644
+--- a/apps/gridcraft-android/src/lib.rs
++++ b/apps/gridcraft-android/src/lib.rs
+@@ -28,6 +28,8 @@ use serde_json::{Value as Json, json};
+ 
+ uniffi::setup_scaffolding!();
+ 
++pub mod telex;
++
+ #[cfg(test)]
+ mod tests;
+ 
+diff --git a/apps/gridcraft-android/src/telex.rs b/apps/gridcraft-android/src/telex.rs
+new file mode 100644
+index 0000000..1edb2bc
+--- /dev/null
++++ b/apps/gridcraft-android/src/telex.rs
+@@ -0,0 +1,405 @@
++//! Vietnamese Telex input processor for physical (hardware) keyboards in GridCraft.
++//!
++//! Converts raw ASCII Telex key sequences (`aa` -> `â`, `aw` -> `ă`, `ee` -> `ê`, `oo` -> `ô`,
++//! `ow` -> `ơ`, `uw` -> `ư`, `dd` -> `đ`, `uo`+`w` -> `ươ`, and tone marks `s`, `f`, `r`, `x`,
++//! `j`, `z`) into precomposed Vietnamese Unicode while preserving Excel formula expressions outside
++//! string literals (`=VLOOKUP(A1, AA1:DD10, 2)`).
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct VowelSpec {
++    pub base: char,
++    pub modifier: u8, // 0 = none, 1 = circumflex (^), 2 = breve/horn (ă, ơ, ư)
++    pub tone: u8,     // 0 = ngang, 1 = sắc, 2 = huyền, 3 = hỏi, 4 = ngã, 5 = nặng
++    pub upper: bool,
++}
++
++struct VowelRow {
++    base: char,
++    modifier: u8,
++    lower: [char; 6],
++    upper: [char; 6],
++}
++
++const VOWEL_TABLE: [VowelRow; 12] = [
++    VowelRow { base: 'a', modifier: 0, lower: ['a', 'á', 'à', 'ả', 'ã', 'ạ'], upper: ['A', 'Á', 'À', 'Ả', 'Ã', 'Ạ'] },
++    VowelRow { base: 'a', modifier: 1, lower: ['â', 'ấ', 'ầ', 'ẩ', 'ẫ', 'ậ'], upper: ['Â', 'Ấ', 'Ầ', 'Ẩ', 'Ẫ', 'Ậ'] },
++    VowelRow { base: 'a', modifier: 2, lower: ['ă', 'ắ', 'ằ', 'ẳ', 'ẵ', 'ặ'], upper: ['Ă', 'Ắ', 'Ằ', 'Ẳ', 'Ẵ', 'Ặ'] },
++    VowelRow { base: 'e', modifier: 0, lower: ['e', 'é', 'è', 'ẻ', 'ẽ', 'ẹ'], upper: ['E', 'É', 'È', 'Ẻ', 'Ẽ', 'Ẹ'] },
++    VowelRow { base: 'e', modifier: 1, lower: ['ê', 'ế', 'ề', 'ể', 'ễ', 'ệ'], upper: ['Ê', 'Ế', 'Ề', 'Ể', 'Ễ', 'Ệ'] },
++    VowelRow { base: 'i', modifier: 0, lower: ['i', 'í', 'ì', 'ỉ', 'ĩ', 'ị'], upper: ['I', 'Í', 'Ì', 'Ỉ', 'Ĩ', 'Ị'] },
++    VowelRow { base: 'o', modifier: 0, lower: ['o', 'ó', 'ò', 'ỏ', 'õ', 'ọ'], upper: ['O', 'Ó', 'Ò', 'Ỏ', 'Õ', 'Ọ'] },
++    VowelRow { base: 'o', modifier: 1, lower: ['ô', 'ố', 'ồ', 'ổ', 'ỗ', 'ộ'], upper: ['Ô', 'Ố', 'Ồ', 'Ổ', 'Ỗ', 'Ộ'] },
++    VowelRow { base: 'o', modifier: 2, lower: ['ơ', 'ớ', 'ờ', 'ở', 'ỡ', 'ợ'], upper: ['Ơ', 'Ớ', 'Ờ', 'Ở', 'Ỡ', 'Ợ'] },
++    VowelRow { base: 'u', modifier: 0, lower: ['u', 'ú', 'ù', 'ủ', 'ũ', 'ụ'], upper: ['U', 'Ú', 'Ù', 'Ủ', 'Ũ', 'Ụ'] },
++    VowelRow { base: 'u', modifier: 2, lower: ['ư', 'ứ', 'ừ', 'ử', 'ữ', 'ự'], upper: ['Ư', 'Ứ', 'Ừ', 'Ử', 'Ữ', 'Ự'] },
++    VowelRow { base: 'y', modifier: 0, lower: ['y', 'ý', 'ỳ', 'ỷ', 'ỹ', 'ỵ'], upper: ['Y', 'Ý', 'Ỳ', 'Ỷ', 'Ỹ', 'Ỵ'] },
++];
++
++const VALID_INITIALS: [&str; 28] = [
++    "", "b", "c", "ch", "d", "đ", "g", "gh", "gi", "h", "k", "kh", "l", "m",
++    "n", "ng", "ngh", "nh", "p", "ph", "qu", "r", "s", "t", "th", "tr", "v", "x",
++];
++
++const VALID_CODAS: [&str; 9] = ["", "c", "ch", "m", "n", "ng", "nh", "p", "t"];
++
++pub fn decode_vowel(ch: char) -> Option<VowelSpec> {
++    for row in &VOWEL_TABLE {
++        for (tone, (&lo, &up)) in row.lower.iter().zip(row.upper.iter()).enumerate() {
++            let t = u8::try_from(tone).unwrap_or(0);
++            if ch == lo {
++                return Some(VowelSpec { base: row.base, modifier: row.modifier, tone: t, upper: false });
++            }
++            if ch == up {
++                return Some(VowelSpec { base: row.base, modifier: row.modifier, tone: t, upper: true });
++            }
++        }
++    }
++    None
++}
++
++pub fn encode_vowel(v: VowelSpec) -> char {
++    let idx = usize::from(v.tone.min(5));
++    for row in &VOWEL_TABLE {
++        if row.base == v.base && row.modifier == v.modifier {
++            return if v.upper { row.upper[idx] } else { row.lower[idx] };
++        }
++    }
++    if v.upper { v.base.to_ascii_uppercase() } else { v.base }
++}
++
++pub fn is_vietnamese_word_char(ch: char) -> bool {
++    ch.is_ascii_alphabetic() || ch == 'đ' || ch == 'Đ' || decode_vowel(ch).is_some()
++}
++
++pub fn is_unquoted_formula_at(full_text: &str, cursor_chars: usize) -> bool {
++    if !full_text.trim_start().starts_with('=') {
++        return false;
++    }
++    let quotes = full_text
++        .chars()
++        .take(cursor_chars)
++        .filter(|&c| c == '"')
++        .count();
++    quotes % 2 == 0
++}
++
++#[derive(Clone, Debug)]
++struct ParsedSyllable {
++    initial: String,
++    vowels: Vec<VowelSpec>,
++    coda: String,
++    tone: u8,
++}
++
++fn parse_syllable(word: &str) -> Option<ParsedSyllable> {
++    let chars: Vec<char> = word.chars().collect();
++    if chars.is_empty() {
++        return None;
++    }
++    let n = chars.len();
++    let mut v_start = chars.iter().position(|&c| decode_vowel(c).is_some())?;
++
++    if v_start == 1
++        && chars.first().is_some_and(|c| c.eq_ignore_ascii_case(&'q'))
++        && chars.get(1).and_then(|&c| decode_vowel(c)).is_some_and(|v| v.base == 'u' && v.modifier == 0)
++        && chars.get(2).and_then(|&c| decode_vowel(c)).is_some()
++    {
++        v_start = 2;
++    } else if v_start == 1
++        && chars.first().is_some_and(|c| c.eq_ignore_ascii_case(&'g'))
++        && chars.get(1).and_then(|&c| decode_vowel(c)).is_some_and(|v| v.base == 'i' && v.modifier == 0)
++        && chars.get(2).and_then(|&c| decode_vowel(c)).is_some()
++    {
++        v_start = 2;
++    }
++
++    let mut v_end = v_start;
++    let mut vowels = Vec::new();
++    let mut tone = 0_u8;
++
++    while v_end < n {
++        let Some(mut v) = chars.get(v_end).and_then(|&c| decode_vowel(c)) else {
++            break;
++        };
++        if v.tone != 0 {
++            tone = v.tone;
++        }
++        v.tone = 0;
++        vowels.push(v);
++        v_end += 1;
++    }
++
++    if chars.iter().skip(v_end).any(|&c| decode_vowel(c).is_some()) {
++        return None;
++    }
++
++    let initial: String = chars.iter().take(v_start).collect();
++    let coda: String = chars.iter().skip(v_end).collect();
++
++    let init_lower = initial.to_lowercase();
++    let coda_lower = coda.to_lowercase();
++
++    if !VALID_INITIALS.contains(&init_lower.as_str()) {
++        return None;
++    }
++    if !VALID_CODAS.contains(&coda_lower.as_str()) {
++        return None;
++    }
++    if vowels.is_empty() || vowels.len() > 3 {
++        return None;
++    }
++
++    Some(ParsedSyllable { initial, vowels, coda, tone })
++}
++
++fn canonical_tone_index(vowels: &[VowelSpec], coda: &str) -> usize {
++    if vowels.len() <= 1 {
++        return 0;
++    }
++    if let Some(idx) = vowels.iter().position(|v| v.base == 'o' && v.modifier == 2) {
++        return idx;
++    }
++    if let Some(idx) = vowels.iter().position(|v| v.modifier != 0) {
++        return idx;
++    }
++    if vowels.len() == 3 {
++        return 1;
++    }
++    usize::from(!coda.is_empty())
++}
++
++fn build_syllable(s: &ParsedSyllable) -> String {
++    let mut vowels: Vec<VowelSpec> = s
++        .vowels
++        .iter()
++        .map(|v| VowelSpec { tone: 0, ..*v })
++        .collect();
++
++    if vowels.len() >= 2 && (!s.coda.is_empty() || vowels.len() >= 3) {
++        for i in 0..(vowels.len() - 1) {
++            let is_u_horn = vowels.get(i).is_some_and(|v| v.base == 'u' && v.modifier == 2);
++            let is_plain_o = vowels.get(i + 1).is_some_and(|v| v.base == 'o' && v.modifier == 0);
++            if is_u_horn && is_plain_o {
++                if let Some(v_o) = vowels.get_mut(i + 1) {
++                    v_o.modifier = 2;
++                }
++            }
++        }
++    }
++
++    if s.tone != 0 && !vowels.is_empty() {
++        let idx = canonical_tone_index(&vowels, &s.coda);
++        if let Some(v) = vowels.get_mut(idx) {
++            v.tone = s.tone;
++        }
++    }
++
++    let mut out = String::with_capacity(s.initial.len() + vowels.len() * 2 + s.coda.len());
++    out.push_str(&s.initial);
++    for v in vowels {
++        out.push(encode_vowel(v));
++    }
++    out.push_str(&s.coda);
++    out
++}
++
++pub fn apply_telex_to_word(word: &str, key: char) -> String {
++    if !key.is_ascii_alphabetic() {
++        let mut s = String::from(word);
++        s.push(key);
++        return s;
++    }
++    if word.is_empty() {
++        return key.to_string();
++    }
++
++    let k = key.to_ascii_lowercase();
++    let chars: Vec<char> = word.chars().collect();
++    let last_char = chars.last().copied().unwrap_or(key);
++
++    if k == 'd' {
++        if word == "đ" {
++            return String::from("dd");
++        }
++        if word == "Đ" {
++            return format!("D{key}");
++        }
++        if word == "d" {
++            return String::from("đ");
++        }
++        if word == "D" {
++            return String::from("Đ");
++        }
++        if let Some(mut parsed) = parse_syllable(word) {
++            if parsed.initial == "d" {
++                parsed.initial = String::from("đ");
++                return build_syllable(&parsed);
++            }
++            if parsed.initial == "D" {
++                parsed.initial = String::from("Đ");
++                return build_syllable(&parsed);
++            }
++            if parsed.initial == "đ" && parsed.coda.is_empty() {
++                parsed.initial = String::from("d");
++                let mut s = build_syllable(&parsed);
++                s.push(key);
++                return s;
++            }
++            if parsed.initial == "Đ" && parsed.coda.is_empty() {
++                parsed.initial = String::from("D");
++                let mut s = build_syllable(&parsed);
++                s.push(key);
++                return s;
++            }
++        }
++        let mut s = String::from(word);
++        s.push(key);
++        return s;
++    }
++
++    if matches!(k, 'a' | 'e' | 'o') {
++        if let Some(last_v) = decode_vowel(last_char) {
++            if last_v.base == k && last_v.modifier == 1 {
++                let reverted = encode_vowel(VowelSpec { modifier: 0, ..last_v });
++                let mut out: String = chars.iter().take(chars.len().saturating_sub(1)).collect();
++                out.push(reverted);
++                out.push(key);
++                return out;
++            }
++        }
++    }
++
++    if k == 'w' {
++        if let Some(last_v) = decode_vowel(last_char) {
++            if last_v.modifier == 2 {
++                if chars.len() >= 2 {
++                    if let Some(prev_v) = chars.get(chars.len() - 2).and_then(|&c| decode_vowel(c)) {
++                        if prev_v.base == 'u' && prev_v.modifier == 2 && last_v.base == 'o' {
++                            let rev_u = encode_vowel(VowelSpec { modifier: 0, ..prev_v });
++                            let rev_o = encode_vowel(VowelSpec { modifier: 0, ..last_v });
++                            let mut out: String = chars.iter().take(chars.len().saturating_sub(2)).collect();
++                            out.push(rev_u);
++                            out.push(rev_o);
++                            out.push(key);
++                            return out;
++                        }
++                    }
++                }
++                let reverted = encode_vowel(VowelSpec { modifier: 0, ..last_v });
++                let mut out: String = chars.iter().take(chars.len().saturating_sub(1)).collect();
++                out.push(reverted);
++                out.push(key);
++                return out;
++            }
++        }
++    }
++
++    let Some(mut parsed) = parse_syllable(word) else {
++        let mut s = String::from(word);
++        s.push(key);
++        return s;
++    };
++
++    if matches!(k, 'a' | 'e' | 'o') {
++        if let Some(target_idx) = parsed.vowels.iter().position(|v| v.base == k && v.modifier == 0) {
++            let v_bases: String = parsed.vowels.iter().map(|v| v.base).collect();
++            let can_circumflex = (k == 'a' && matches!(v_bases.as_str(), "a" | "ay" | "au" | "ua" | "uay"))
++                || (k == 'e' && matches!(v_bases.as_str(), "e" | "eu" | "ie" | "ye" | "ue" | "uye"))
++                || (k == 'o' && matches!(v_bases.as_str(), "o" | "oi" | "uo"));
++            if can_circumflex {
++                if let Some(v) = parsed.vowels.get_mut(target_idx) {
++                    v.modifier = 1;
++                }
++                return build_syllable(&parsed);
++            }
++        }
++    }
++
++    if k == 'w' {
++        let v_bases: String = parsed.vowels.iter().map(|v| v.base).collect();
++        let has_unmodified_uo = v_bases.starts_with("uo")
++            && (parsed.vowels.first().is_some_and(|v| v.modifier == 0)
++                || parsed.vowels.get(1).is_some_and(|v| v.modifier == 0));
++
++        if !has_unmodified_uo && parsed.vowels.iter().any(|v| v.modifier == 2) {
++            for v in &mut parsed.vowels {
++                if v.modifier == 2 {
++                    v.modifier = 0;
++                }
++            }
++            let mut s = build_syllable(&parsed);
++            s.push(key);
++            return s;
++        }
++
++        if matches!(v_bases.as_str(), "uo" | "uoi" | "uou") {
++            if let Some(v0) = parsed.vowels.get_mut(0) {
++                v0.modifier = 2;
++            }
++            if let Some(v1) = parsed.vowels.get_mut(1) {
++                v1.modifier = 2;
++            }
++            return build_syllable(&parsed);
++        }
++
++        if matches!(v_bases.as_str(), "a" | "oa") {
++            if let Some(a_idx) = parsed.vowels.iter().position(|v| v.base == 'a') {
++                if let Some(va) = parsed.vowels.get_mut(a_idx) {
++                    va.modifier = 2;
++                }
++                return build_syllable(&parsed);
++            }
++        }
++
++        if matches!(v_bases.as_str(), "o" | "oi" | "u" | "ua" | "ui" | "uu") {
++            if let Some(v0) = parsed.vowels.get_mut(0) {
++                v0.modifier = 2;
++            }
++            return build_syllable(&parsed);
++        }
++
++        let mut s = String::from(word);
++        s.push(key);
++        return s;
++    }
++
++    let new_tone = match k {
++        's' => Some(1_u8),
++        'f' => Some(2_u8),
++        'r' => Some(3_u8),
++        'x' => Some(4_u8),
++        'j' => Some(5_u8),
++        _ => None,
++    };
++
++    if let Some(t) = new_tone {
++        if parsed.tone == t {
++            parsed.tone = 0;
++            let mut s = build_syllable(&parsed);
++            s.push(key);
++            return s;
++        }
++        parsed.tone = t;
++        return build_syllable(&parsed);
++    }
++
++    if k == 'z' {
++        if parsed.tone != 0 {
++            parsed.tone = 0;
++            return build_syllable(&parsed);
++        }
++        let mut s = String::from(word);
++        s.push(key);
++        return s;
++    }
++
++    let mut combined = String::from(word);
++    combined.push(key);
++    if let Some(reparsed) = parse_syllable(&combined) {
++        if reparsed.tone != 0 || reparsed.vowels.iter().any(|v| v.modifier == 2) {
++            return build_syllable(&reparsed);
++        }
++    }
++
++    combined
++}

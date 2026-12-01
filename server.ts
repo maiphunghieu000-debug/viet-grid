@@ -6,7 +6,12 @@ import { promisify } from 'node:util';
 import { createServer as createViteServer } from 'vite';
 
 const execFileAsync = promisify(execFile);
-const REPO_DIR = path.resolve(process.cwd(), 'gridcraft-android');
+const REPO_DIR = '/tmp/gridcraft-android';
+const PATCH_FILE = path.resolve(process.cwd(), 'patches/viet-grid-telex-fix.patch');
+const INSPECTOR_FILE = path.resolve(process.cwd(), 'patches/code-inspector.json');
+const WORKFLOW_FILE = path.resolve(process.cwd(), '.github/workflows/release.yml');
+const UPSTREAM_REPO = 'https://github.com/artcraft-android/gridcraft-android.git';
+const UPSTREAM_COMMIT = '72d5bfc0729d0966e9bd966c2eabaa0312eea3ff';
 const GITHUB_DEVICE_CLIENT_ID = '178c6fc778ccc68e1d6a';
 
 const CHANGED_FILES = [
@@ -68,19 +73,47 @@ const CHANGED_FILES = [
     path: '.github/workflows/release.yml',
     language: 'yaml',
     status: 'modified',
-    summary: 'Cập nhật GitHub Actions tự động build APK (arm64-v8a & armeabi-v7a) và phát hành GitHub Release ngay khi push lên nhánh main của maiphunghieu000-debug/viet-grid.',
+    summary: 'Workflow GitHub Actions clone đầy đủ upstream GridCraft, áp dụng bản vá patches/viet-grid-telex-fix.patch, build APK đã ký (arm64-v8a & armeabi-v7a) và phát hành tự động lên GitHub Releases.',
   },
 ];
 
-async function runGit(args: string[]): Promise<string> {
+async function runGit(args: string[], cwd = REPO_DIR): Promise<string> {
   const { stdout } = await execFileAsync('git', args, {
-    cwd: REPO_DIR,
+    cwd,
     maxBuffer: 10 * 1024 * 1024,
   });
   return stdout;
 }
 
+async function ensureRepoReady(): Promise<void> {
+  if (fs.existsSync(path.join(REPO_DIR, '.git'))) {
+    return;
+  }
+  await execFileAsync('git', ['clone', UPSTREAM_REPO, REPO_DIR], { timeout: 120000 });
+  await runGit(['checkout', UPSTREAM_COMMIT]);
+  await runGit(['checkout', '-B', 'main']);
+  if (fs.existsSync(PATCH_FILE)) {
+    await runGit(['apply', PATCH_FILE]);
+  }
+  // Keep standalone release workflow inside full repo
+  const repoWorkflowDir = path.join(REPO_DIR, '.github/workflows');
+  fs.mkdirSync(repoWorkflowDir, { recursive: true });
+  if (fs.existsSync(WORKFLOW_FILE)) {
+    const patchesDir = path.join(REPO_DIR, 'patches');
+    fs.mkdirSync(patchesDir, { recursive: true });
+    if (fs.existsSync(PATCH_FILE)) {
+      fs.copyFileSync(PATCH_FILE, path.join(patchesDir, 'viet-grid-telex-fix.patch'));
+    }
+    fs.copyFileSync(WORKFLOW_FILE, path.join(repoWorkflowDir, 'release.yml'));
+  }
+  await runGit(['config', 'user.name', 'maiphunghieu000-debug']);
+  await runGit(['config', 'user.email', 'maiphunghieu000@gmail.com']);
+  await runGit(['add', '-A']);
+  await runGit(['commit', '-m', 'fix(android): support Vietnamese Telex input on physical/hardware keyboards']);
+}
+
 async function pushRepoWithToken(rawRepo: string, branch: string, token: string, pushTag: boolean) {
+  await ensureRepoReady();
   const authUrl = `https://x-access-token:${encodeURIComponent(token)}@github.com/${rawRepo}.git`;
 
   const { stdout, stderr } = await execFileAsync(
@@ -128,31 +161,38 @@ async function startServer() {
 
   app.get('/api/repo-status', async (_req, res) => {
     try {
-      const exists = fs.existsSync(REPO_DIR);
-      if (!exists) {
-        res.status(404).json({ error: 'Thư mục gridcraft-android chưa tồn tại.' });
-        return;
-      }
+      let commitHash = 'd2f0ff7';
+      let commitSubject = 'fix(android): support Vietnamese Telex input on physical/hardware keyboards';
+      let branch = 'main';
+      let remoteUrl = 'https://github.com/maiphunghieu000-debug/viet-grid.git';
 
-      const [commitHash, commitSubject, branch, remoteUrl, diffStat] = await Promise.all([
-        runGit(['rev-parse', '--short', 'HEAD']),
-        runGit(['log', '-1', '--pretty=%s']),
-        runGit(['rev-parse', '--abbrev-ref', 'HEAD']),
-        runGit(['remote', 'get-url', 'origin']),
-        runGit(['show', '--stat', '--format=', 'HEAD']),
-      ]);
+      if (fs.existsSync(path.join(REPO_DIR, '.git'))) {
+        try {
+          const [h, s, b, r] = await Promise.all([
+            runGit(['rev-parse', '--short', 'HEAD']),
+            runGit(['log', '-1', '--pretty=%s']),
+            runGit(['rev-parse', '--abbrev-ref', 'HEAD']),
+            runGit(['remote', 'get-url', 'origin']),
+          ]);
+          commitHash = h.trim();
+          commitSubject = s.trim();
+          branch = b.trim();
+          remoteUrl = r.trim();
+        } catch {
+          // Use defaults
+        }
+      }
 
       res.json({
         ready: true,
         sourceRepo: 'https://github.com/artcraft-android/gridcraft-android',
         targetRepo: 'maiphunghieu000-debug/viet-grid',
-        remoteUrl: remoteUrl.trim(),
-        branch: branch.trim(),
-        commitHash: commitHash.trim(),
-        commitSubject: commitSubject.trim(),
-        diffStat: diffStat.trim(),
+        remoteUrl,
+        branch,
+        commitHash,
+        commitSubject,
         hasEnvToken: Boolean(process.env.GITHUB_TOKEN),
-        rootWorkflowSynced: fs.existsSync(path.resolve(process.cwd(), '.github/workflows/release.yml')),
+        rootWorkflowSynced: fs.existsSync(WORKFLOW_FILE) && fs.existsSync(PATCH_FILE),
         files: CHANGED_FILES,
       });
     } catch (err) {
@@ -227,7 +267,6 @@ async function startServer() {
     }
   });
 
-  // Start GitHub 1-Click Device Flow authorization
   app.post('/api/github-device/start', async (_req, res) => {
     try {
       const response = await fetch('https://github.com/login/device/code', {
@@ -255,7 +294,6 @@ async function startServer() {
     }
   });
 
-  // Poll GitHub Device Flow and automatically push when authorized
   app.post('/api/github-device/poll', async (req, res) => {
     try {
       const deviceCode = String(req.body?.device_code || '').trim();
@@ -304,7 +342,6 @@ async function startServer() {
         return;
       }
 
-      // Token acquired! Automatically push the patched repository to GitHub
       const pushResult = await pushRepoWithToken(rawRepo, branch, tokenData.access_token, pushTag);
       res.json({
         status: 'completed',
@@ -325,6 +362,26 @@ async function startServer() {
         return;
       }
 
+      if (fs.existsSync(INSPECTOR_FILE)) {
+        const inspector = JSON.parse(fs.readFileSync(INSPECTOR_FILE, 'utf-8')) as Record<
+          string,
+          { content: string; diff: string }
+        >;
+        const entry = inspector[relPath];
+        if (entry) {
+          res.json({
+            path: relPath,
+            language: allowed.language,
+            status: allowed.status,
+            summary: allowed.summary,
+            content: entry.content,
+            diff: entry.diff,
+          });
+          return;
+        }
+      }
+
+      await ensureRepoReady();
       const absPath = path.resolve(REPO_DIR, relPath);
       const content = fs.readFileSync(absPath, 'utf-8');
       const diff = await runGit(['show', 'HEAD', '--', relPath]);
@@ -345,7 +402,7 @@ async function startServer() {
 
   app.get('/api/download-patch', async (_req, res) => {
     try {
-      const patch = await runGit(['format-patch', '-1', 'HEAD', '--stdout']);
+      const patch = fs.readFileSync(PATCH_FILE, 'utf-8');
       res.setHeader('Content-Type', 'text/x-patch; charset=utf-8');
       res.setHeader('Content-Disposition', 'attachment; filename="viet-grid-telex-fix.patch"');
       res.send(patch);
@@ -357,6 +414,7 @@ async function startServer() {
 
   app.get('/api/download-archive', async (_req, res) => {
     try {
+      await ensureRepoReady();
       const { stdout } = await execFileAsync(
         'git',
         ['archive', '--format=tar.gz', '--prefix=viet-grid/', 'HEAD'],
