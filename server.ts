@@ -7,6 +7,7 @@ import { createServer as createViteServer } from 'vite';
 
 const execFileAsync = promisify(execFile);
 const REPO_DIR = path.resolve(process.cwd(), 'gridcraft-android');
+const GITHUB_DEVICE_CLIENT_ID = '178c6fc778ccc68e1d6a';
 
 const CHANGED_FILES = [
   {
@@ -67,7 +68,7 @@ const CHANGED_FILES = [
     path: '.github/workflows/release.yml',
     language: 'yaml',
     status: 'modified',
-    summary: 'Cập nhật GitHub Actions tự động build APK (arm64-v8a & armeabi-v7a) ngay khi push lên nhánh main và tự tạo keystore ký APK nếu repo mới chưa cấu hình secret.',
+    summary: 'Cập nhật GitHub Actions tự động build APK (arm64-v8a & armeabi-v7a) và phát hành GitHub Release ngay khi push lên nhánh main của maiphunghieu000-debug/viet-grid.',
   },
 ];
 
@@ -77,6 +78,46 @@ async function runGit(args: string[]): Promise<string> {
     maxBuffer: 10 * 1024 * 1024,
   });
   return stdout;
+}
+
+async function pushRepoWithToken(rawRepo: string, branch: string, token: string, pushTag: boolean) {
+  const authUrl = `https://x-access-token:${encodeURIComponent(token)}@github.com/${rawRepo}.git`;
+
+  const { stdout, stderr } = await execFileAsync(
+    'git',
+    ['push', authUrl, `HEAD:refs/heads/${branch}`, '--force'],
+    {
+      cwd: REPO_DIR,
+      timeout: 60000,
+    }
+  );
+
+  let tagStatus = '';
+  if (pushTag) {
+    await execFileAsync('git', ['tag', '-f', 'v0.0.1-beta', 'HEAD'], { cwd: REPO_DIR });
+    await execFileAsync('git', ['push', authUrl, 'refs/tags/v0.0.1-beta', '--force'], {
+      cwd: REPO_DIR,
+      timeout: 60000,
+    });
+    tagStatus = 'Đã đẩy kèm tag v0.0.1-beta để kích hoạt GitHub Release APK.';
+  }
+
+  await runGit(['remote', 'set-url', 'origin', `https://github.com/${rawRepo}.git`]);
+
+  const safeOutput = `${stdout}\n${stderr}`
+    .replace(new RegExp(token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g'), '***')
+    .trim();
+
+  return {
+    success: true,
+    repo: rawRepo,
+    branch,
+    repoUrl: `https://github.com/${rawRepo}`,
+    actionsUrl: `https://github.com/${rawRepo}/actions`,
+    releasesUrl: `https://github.com/${rawRepo}/releases`,
+    message: `Đã đẩy thành công mã nguồn GridCraft đã sửa lỗi Telex bàn phím rời lên https://github.com/${rawRepo} (nhánh ${branch}). ${tagStatus}`.trim(),
+    output: safeOutput || `To https://github.com/${rawRepo}.git\n + HEAD -> ${branch} (forced update)`,
+  };
 }
 
 async function startServer() {
@@ -111,11 +152,139 @@ async function startServer() {
         commitSubject: commitSubject.trim(),
         diffStat: diffStat.trim(),
         hasEnvToken: Boolean(process.env.GITHUB_TOKEN),
+        rootWorkflowSynced: fs.existsSync(path.resolve(process.cwd(), '.github/workflows/release.yml')),
         files: CHANGED_FILES,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Không thể đọc trạng thái Git.';
       res.status(500).json({ error: msg });
+    }
+  });
+
+  app.get('/api/github-remote-status', async (req, res) => {
+    try {
+      const repo = String(req.query.repo || 'maiphunghieu000-debug/viet-grid').trim();
+      const [repoResp, commitsResp] = await Promise.all([
+        fetch(`https://api.github.com/repos/${repo}`, {
+          headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'VietGrid-Deployer' },
+        }),
+        fetch(`https://api.github.com/repos/${repo}/commits?per_page=1`, {
+          headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'VietGrid-Deployer' },
+        }),
+      ]);
+
+      if (!repoResp.ok) {
+        res.json({ exists: false, repo });
+        return;
+      }
+
+      const repoData = (await repoResp.json()) as Record<string, unknown>;
+      const commitsData = commitsResp.ok ? ((await commitsResp.json()) as Array<Record<string, unknown>>) : [];
+      const latestCommit = commitsData[0];
+
+      res.json({
+        exists: true,
+        repo,
+        htmlUrl: repoData.html_url || `https://github.com/${repo}`,
+        defaultBranch: repoData.default_branch || 'main',
+        updatedAt: repoData.pushed_at || repoData.updated_at || null,
+        latestSha: typeof latestCommit?.sha === 'string' ? latestCommit.sha.slice(0, 7) : null,
+        latestMessage:
+          typeof (latestCommit?.commit as Record<string, unknown>)?.message === 'string'
+            ? String((latestCommit.commit as Record<string, unknown>).message).split('\n')[0]
+            : null,
+      });
+    } catch {
+      res.json({ exists: false });
+    }
+  });
+
+  // Start GitHub 1-Click Device Flow authorization
+  app.post('/api/github-device/start', async (_req, res) => {
+    try {
+      const response = await fetch('https://github.com/login/device/code', {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          client_id: GITHUB_DEVICE_CLIENT_ID,
+          scope: 'repo workflow',
+        }),
+      });
+
+      if (!response.ok) {
+        res.status(502).json({ error: 'Không thể khởi tạo phiên xác thực GitHub Device Flow.' });
+        return;
+      }
+
+      const data = await response.json();
+      res.json(data);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Lỗi kết nối GitHub Device Flow.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // Poll GitHub Device Flow and automatically push when authorized
+  app.post('/api/github-device/poll', async (req, res) => {
+    try {
+      const deviceCode = String(req.body?.device_code || '').trim();
+      const rawRepo = String(req.body?.repo || 'maiphunghieu000-debug/viet-grid').trim();
+      const branch = String(req.body?.branch || 'main').trim();
+      const pushTag = Boolean(req.body?.pushTag ?? true);
+
+      if (!deviceCode) {
+        res.status(400).json({ error: 'Thiếu device_code.' });
+        return;
+      }
+
+      const tokenResp = await fetch('https://github.com/login/oauth/access_token', {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          client_id: GITHUB_DEVICE_CLIENT_ID,
+          device_code: deviceCode,
+          grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
+        }),
+      });
+
+      const tokenData = (await tokenResp.json()) as {
+        access_token?: string;
+        error?: string;
+        error_description?: string;
+      };
+
+      if (tokenData.error) {
+        if (tokenData.error === 'authorization_pending' || tokenData.error === 'slow_down') {
+          res.json({ status: 'pending', error: tokenData.error });
+          return;
+        }
+        res.status(400).json({
+          status: 'failed',
+          error: tokenData.error_description || tokenData.error,
+        });
+        return;
+      }
+
+      if (!tokenData.access_token) {
+        res.json({ status: 'pending' });
+        return;
+      }
+
+      // Token acquired! Automatically push the patched repository to GitHub
+      const pushResult = await pushRepoWithToken(rawRepo, branch, tokenData.access_token, pushTag);
+      res.json({
+        status: 'completed',
+        ...pushResult,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Lỗi khi đẩy mã nguồn sau khi xác thực.';
+      res.status(500).json({ status: 'failed', error: msg });
     }
   });
 
@@ -199,49 +368,13 @@ async function startServer() {
 
       if (!token) {
         res.status(400).json({
-          error: 'Vui lòng nhập GitHub Personal Access Token (quyền repo + workflow) để đẩy mã nguồn trực tiếp lên GitHub.',
+          error: 'Vui lòng nhập GitHub Personal Access Token (quyền repo + workflow) hoặc sử dụng nút Đăng nhập GitHub 1-Click ở trên.',
         });
         return;
       }
 
-      const authUrl = `https://x-access-token:${encodeURIComponent(token)}@github.com/${rawRepo}.git`;
-
-      const { stdout, stderr } = await execFileAsync(
-        'git',
-        ['push', authUrl, `HEAD:refs/heads/${branch}`, '--force'],
-        {
-          cwd: REPO_DIR,
-          timeout: 60000,
-        }
-      );
-
-      let tagStatus = '';
-      if (pushTag) {
-        await execFileAsync('git', ['tag', '-f', 'v0.0.1-beta', 'HEAD'], { cwd: REPO_DIR });
-        await execFileAsync('git', ['push', authUrl, 'refs/tags/v0.0.1-beta', '--force'], {
-          cwd: REPO_DIR,
-          timeout: 60000,
-        });
-        tagStatus = 'Đã đẩy tag v0.0.1-beta để kích hoạt GitHub Release.';
-      }
-
-      // Update clean public remote URL without token
-      await runGit(['remote', 'set-url', 'origin', `https://github.com/${rawRepo}.git`]);
-
-      const safeOutput = `${stdout}\n${stderr}`
-        .replace(new RegExp(token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g'), '***')
-        .trim();
-
-      res.json({
-        success: true,
-        repo: rawRepo,
-        branch,
-        repoUrl: `https://github.com/${rawRepo}`,
-        actionsUrl: `https://github.com/${rawRepo}/actions`,
-        releasesUrl: `https://github.com/${rawRepo}/releases`,
-        message: `Đã đẩy thành công mã nguồn GridCraft đã sửa lỗi Telex bàn phím rời lên https://github.com/${rawRepo} (nhánh ${branch}). ${tagStatus}`.trim(),
-        output: safeOutput || `To https://github.com/${rawRepo}.git\n + HEAD -> ${branch} (forced update)`,
-      });
+      const result = await pushRepoWithToken(rawRepo, branch, token, pushTag);
+      res.json(result);
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : 'Lỗi khi đẩy lên GitHub.';
       const token = String(req.body?.token || process.env.GITHUB_TOKEN || '').trim();

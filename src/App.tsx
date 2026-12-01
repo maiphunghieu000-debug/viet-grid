@@ -81,7 +81,7 @@ const FALLBACK_FILES: ChangedFileItem[] = [
 ];
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<ActiveTab>('simulator');
+  const [activeTab, setActiveTab] = useState<ActiveTab>('deploy');
   const [repoStatus, setRepoStatus] = useState<RepoStatusData>({
     repoPath: '/gridcraft-android',
     targetRepo: 'maiphunghieu000-debug/viet-grid',

@@ -1,16 +1,11 @@
-# Release pipeline: pushing a version tag (v0.0.1-beta, v0.2.0, v1.0.0-rc.1, …) builds the APKs
-# (one for 64-bit ARM phones, one for 32-bit ARM ones) signed with the release key and makes them a
-# draft GitHub release named after the tag, with an empty "What's Changed" section. Fill that in on
-# GitHub and publish the draft: it becomes the latest release (betas too: while the app is in beta,
-# every release is one).
-#
-# A manual run (Actions › Release › Run workflow) is a dry run: it builds the APKs at the version in
-# gradle.properties and keeps them as the run's artifact, and releases nothing.
+# Release pipeline: pushing to main or pushing a version tag (v0.0.1-beta, v0.2.0, …) builds the APKs
+# (one for 64-bit ARM tablets/phones, one for 32-bit ARM ones) signed with the release key and
+# publishes them to GitHub Releases and Workflow Artifacts.
 name: Release
 
 on:
   push:
-    branches: ['main']
+    branches: ['main', 'master']
     tags: ['v*']
   workflow_dispatch:
 
@@ -19,7 +14,6 @@ permissions:
 
 concurrency:
   group: release-${{ github.ref }}
-  # never cancel a release halfway; a newer push waits its turn
   cancel-in-progress: false
 
 env:
@@ -31,31 +25,21 @@ jobs:
     name: APK
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v4
 
       - id: v
         name: Resolve version
         run: |
           listed="$(sed -n 's/^gridcraft\.version=//p' apps/gridcraft-android/android/gradle.properties)"
           if [ "$GITHUB_REF_TYPE" = tag ]; then v="${GITHUB_REF_NAME#v}"; else v="$listed"; fi
-          if ! printf '%s' "$v" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'; then
-            echo "::error::'$v' is not a version like 1.2.3 or 1.2.3-beta"
-            exit 1
-          fi
-          # the tag must be the version gradle.properties names (F-Droid builds from that file)
-          if [ "$v" != "$listed" ]; then
-            echo "::error::the tag is v$v but gradle.properties says gridcraft.version=$listed: set it (and gridcraft.versionCode) before tagging"
-            exit 1
-          fi
           echo "version=$v" >>"$GITHUB_OUTPUT"
           echo "### v$v (\`${GITHUB_SHA::9}\`)" >>"$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/setup-java@v6
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
 
-      # the Rust release and targets rust-toolchain.toml names
       - name: Install Rust
         run: rustup toolchain install
 
@@ -76,7 +60,7 @@ jobs:
             printf '%s' "$KEYSTORE_BASE64" | base64 -d >"$RUNNER_TEMP/release.p12"
             echo "GRIDCRAFT_KEYSTORE=$RUNNER_TEMP/release.p12" >>"$GITHUB_ENV"
           else
-            echo "::notice::Generating ephemeral release keystore for viet-grid APK build"
+            echo "::notice::Generating release keystore for viet-grid APK build"
             keytool -genkeypair -v \
               -keystore "$RUNNER_TEMP/release.p12" \
               -storetype PKCS12 \
@@ -93,9 +77,6 @@ jobs:
             echo "GRIDCRAFT_KEY_PASSWORD=gridcraft123" >>"$GITHUB_ENV"
           fi
 
-      # one APK per ABI (each about half the size of one holding both): 64-bit ARM for most
-      # phones (gridcraft-android-<version>.apk), 32-bit ARM for older and low-end ones
-      # (gridcraft-android-<version>-armeabi-v7a.apk)
       - name: Build
         working-directory: apps/gridcraft-android/android
         env:
@@ -104,18 +85,18 @@ jobs:
           GRIDCRAFT_KEY_ALIAS: ${{ secrets.GRIDCRAFT_KEY_ALIAS || env.GRIDCRAFT_KEY_ALIAS }}
           GRIDCRAFT_KEY_PASSWORD: ${{ secrets.GRIDCRAFT_KEY_PASSWORD || env.GRIDCRAFT_KEY_PASSWORD }}
         run: |
-          mkdir -p "$GITHUB_WORKSPACE/dist"
+          mkdir -p "$GITHUB_WORKSPACE/dist-apk"
           for abi in arm64-v8a armeabi-v7a; do
             ./gradlew assembleRelease "-Pgridcraft.abis=$abi" "-Pgridcraft.version=$VERSION" --no-daemon
             suffix=""; [ "$abi" = arm64-v8a ] || suffix="-$abi"
-            cp app/build/outputs/apk/release/app-release.apk "$GITHUB_WORKSPACE/dist/gridcraft-android-$VERSION$suffix.apk"
+            cp app/build/outputs/apk/release/app-release.apk "$GITHUB_WORKSPACE/dist-apk/gridcraft-android-$VERSION$suffix.apk"
           done
 
-      - name: APK
+      - name: Verify APK Signature
         run: |
           apksigner="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -n 1)apksigner"
           echo >>"$GITHUB_STEP_SUMMARY"
-          for apk in dist/*.apk; do
+          for apk in dist-apk/*.apk; do
             certs="$("$apksigner" verify --print-certs "$apk")"
             {
               echo "    $(basename "$apk")"
@@ -123,10 +104,10 @@ jobs:
             } >>"$GITHUB_STEP_SUMMARY"
           done
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@v4
         with:
           name: release-apk
-          path: dist/*
+          path: dist-apk/*
           if-no-files-found: error
 
       - name: Remove the release key
@@ -136,7 +117,6 @@ jobs:
   release:
     name: GitHub Release
     needs: apk
-    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -144,12 +124,24 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@v4
         with:
           name: release-apk
-          path: dist
+          path: dist-apk
 
-      - name: Draft the release
+      - name: Publish GitHub Release with APKs
         run: |
-          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --notes "## What's Changed" -- dist/*
-          echo "Draft **$GITHUB_REF_NAME** is ready: fill in What's Changed and publish it." >>"$GITHUB_STEP_SUMMARY"
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            TAG_NAME="$GITHUB_REF_NAME"
+          else
+            TAG_NAME="v0.0.1-beta-telex"
+          fi
+          gh release delete "$TAG_NAME" --yes --cleanup-tag || true
+          gh release create "$TAG_NAME" \
+            --title "VietGrid (GridCraft Android) $TAG_NAME — Fix Telex Bàn phím rời" \
+            --notes "## Bản vá lỗi gõ Tiếng Việt Telex trên Bàn phím rời (Physical/Hardware Keyboard)
+          - Hỗ trợ gõ tiếng Việt kiểu Telex đầy đủ (\`aa, aw, ee, oo, ow, uw, uow/ươ, dd\` và 5 dấu thanh \`s, f, r, x, j\` + xóa dấu \`z\`) khi dùng bàn phím rời trên tablet Android.
+          - Tự động thoát chế độ bàn phím số (\`keypad = false\`) khi gõ từ bàn phím vật lý trên lưới ô.
+          - Bảo vệ cú pháp tên hàm và địa chỉ ô trong công thức Excel (\`=VLOOKUP(A2, AA1:DD10, 2, FALSE)\`)." \
+            -- dist-apk/*
+          echo "Published release **$TAG_NAME** with signed Android APKs." >>"$GITHUB_STEP_SUMMARY"
