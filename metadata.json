@@ -1,0 +1,6 @@
+{
+  "name": "VietGrid — GridCraft Android Telex Fix & Deployer",
+  "description": "Khắc phục lỗi gõ tiếng Việt kiểu Telex bằng bàn phím rời trên GridCraft Android (Rust + Jetpack Compose) và triển khai trực tiếp lên GitHub maiphunghieu000-debug/viet-grid.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
